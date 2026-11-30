@@ -827,6 +827,34 @@ fn a_note_that_prints_nothing_is_not_outside_the_sheet() {
     run(&mut s, "drawing.note.add", json!({"anchor": {"sheet": ids::encode(sheet)}, "at": [20, 20], "content": content}));
     let reply = checked(&mut s, json!({}));
     assert!(of_kind(&reply, "outside_sheet").is_empty(), "{reply}");
+    assert!(of_kind(&reply, "failed").is_empty(), "{reply}");
+}
+
+/// One visible letter keeps glyph work small on both sides of the paper-text character limit.
+#[test]
+fn an_overlong_sheet_note_is_reported_when_checking_and_exporting() {
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"length": 10, "width": 10, "height": 10}));
+    run(&mut s, "drawing.create", json!({"standard_views": false, "first_sheet_name": "Notes", "omit_first_sheet_title_block": true}));
+    let limit = solidcraft_sketch::MAX_TEXT_CHARS;
+    let note = |s: &mut Session, y: i32, len: usize| {
+        let content = format!("I{}", " ".repeat(len - 1));
+        run(s, "drawing.note.add", json!({"anchor": {"sheet": "Notes"}, "at": [20, y], "content": content}))["note"].clone()
+    };
+    let drawn = note(&mut s, 20, limit);
+    let refused = note(&mut s, 40, limit + 1);
+    let reply = checked(&mut s, json!({}));
+    assert_eq!(of_kind(&reply, "failed"), [named("note", &refused)], "{reply}");
+    let finding = reply["findings"].as_array().unwrap().iter().find(|f| f["kind"] == "failed").unwrap();
+    assert!(finding["why"].as_str().unwrap().contains(&format!("{limit} characters")), "{finding}");
+
+    let export = run(&mut s, "drawing.export", json!({"sheet": "Notes", "format": "svg"}));
+    let notes = export["notes"].as_array().unwrap();
+    let state = |id: &Value| notes.iter().find(|entry| &entry["note"] == id).unwrap();
+    assert_eq!(state(&drawn)["drawn"], true);
+    assert_eq!(state(&refused)["drawn"], false);
+    assert_eq!(state(&refused)["status"], "ok");
+    assert_eq!(state(&refused)["why"], finding["why"]);
 }
 
 /// [`plate`] with a component, Bolt, a 10 mm cube above it, on revolute joint Turn about Z, and an

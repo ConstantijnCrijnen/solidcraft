@@ -620,7 +620,7 @@ fn measure(
     wait: bool,
 ) -> Result<PaperLines> {
     if text.chars().count() > MAX_TEXT_CHARS {
-        return Err(SketchError::TooLarge);
+        return Err(SketchError::Invalid(format!("text on paper is limited to {MAX_TEXT_CHARS} characters")));
     }
     check_height(height)?;
     check_spacing(style)?;

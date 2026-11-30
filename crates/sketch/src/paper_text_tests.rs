@@ -1042,7 +1042,8 @@ fn hostile_numbers_and_sizes_are_refused() {
     for (at, height, angle) in [(AT, f64::NAN, 0.0), (AT, 0.0, 0.0), (AT, 1e7, 0.0), (v(f64::NAN, 0.0), 5.0, 0.0), (AT, 5.0, f64::INFINITY)] {
         assert!(paper_text("A", None, "", at, height, angle, &plain).is_err(), "{at:?} {height} {angle}");
     }
-    assert!(matches!(paper_text(&"A".repeat(MAX_TEXT_CHARS + 1), None, "", AT, 5.0, 0.0, &plain), Err(SketchError::TooLarge)));
+    let error = paper_text(&"A".repeat(MAX_TEXT_CHARS + 1), None, "", AT, 5.0, 0.0, &plain).err().unwrap();
+    assert_eq!(error, SketchError::Invalid(format!("text on paper is limited to {MAX_TEXT_CHARS} characters")));
     assert!(paper_text("A", None, "", AT, 5.0, 0.0, &TextStyle { letter_spacing: f64::NAN, ..TextStyle::default() }).is_err());
 }
 
@@ -1126,7 +1127,8 @@ fn measuring_refuses_what_setting_would() {
         assert!(paper_lines("A", None, "", 5.0, Some(wrap), &plain).is_err(), "{wrap}");
     }
     assert!(paper_lines("A", None, "", f64::NAN, None, &plain).is_err());
-    assert!(matches!(paper_lines(&"A ".repeat(MAX_TEXT_CHARS), None, "", 5.0, Some(10.0), &plain), Err(SketchError::TooLarge)));
+    let error = paper_lines(&"A ".repeat(MAX_TEXT_CHARS), None, "", 5.0, Some(10.0), &plain).err().unwrap();
+    assert_eq!(error, SketchError::Invalid(format!("text on paper is limited to {MAX_TEXT_CHARS} characters")));
     assert!(paper_lines_in(&repo_fonts(), "A \u{e000}", None, "", 5.0, Some(40.0), &plain).unwrap_err().to_string().contains("no glyph for"));
     assert!(paper_lines("A", None, "", 5.0, None, &TextStyle { bold: true, ..plain.clone() }).is_err());
     assert!(paper_lines("A", None, "", 5.0, None, &plain).unwrap().set(AT, f64::NAN).is_err());
@@ -1308,7 +1310,8 @@ fn source_flow_bounds_text_runs_and_cumulative_fingerprint_work() {
     let plain = TextStyle::default();
     let produced = paper_text_with_flow(&"A".repeat(MAX_TEXT_CHARS), None, "", AT, 5.0, 0.0, &plain).unwrap();
     produced.flow().check_runs(produced.runs()).unwrap();
-    assert!(matches!(paper_text_with_flow(&"A".repeat(MAX_TEXT_CHARS + 1), None, "", AT, 5.0, 0.0, &plain), Err(SketchError::TooLarge)));
+    let error = paper_text_with_flow(&"A".repeat(MAX_TEXT_CHARS + 1), None, "", AT, 5.0, 0.0, &plain).err().unwrap();
+    assert_eq!(error, SketchError::Invalid(format!("text on paper is limited to {MAX_TEXT_CHARS} characters")));
     let (mut runs, _) = set("A", &plain);
     let glyph = runs[0].glyphs[0];
     runs[0].glyphs.resize(solidcraft_geom::paper::text::MAX_RUN_GLYPHS + 1, glyph);

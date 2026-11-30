@@ -1753,6 +1753,11 @@ impl Assembly {
         for one in texts {
             let mut why = one.why.clone();
             let kind = one.group.kind;
+            // A sheet note has no leaders, so a layout reason means its text was refused.
+            if kind == ObjectKind::Note && why.is_some() {
+                self.notes.push(NoteState { note: one.object, view: None, status: dimension::Status::Ok, drawn: false, why });
+                continue;
+            }
             let drawn = match self.add(&one.group, &one.fonts, Vec2::ZERO, DrawnFor::Sheet) {
                 Ok(bounds_mm) => {
                     self.objects.extend(SheetObject::on_paper(one.object, kind, bounds_mm, None).map(banded(DrawnFor::Sheet)));
