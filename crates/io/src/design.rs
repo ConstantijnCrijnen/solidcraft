@@ -1140,6 +1140,45 @@ pub fn read_container_bytes(path: &str) -> Option<Vec<u8>> {
     Some(bytes)
 }
 
+/// The file each component link of a design names, as the design stores it (relative to its own
+/// folder once saved), read from `document.json` alone: no geometry, blob, cache or preview is
+/// read or evaluated, so scanning a folder of designs for what they link costs one small part
+/// each. A link to a design that came from the session names no file and is left out. A drawing
+/// names no component links. The file is read as opening one reads it: inside the folders this
+/// process may use, a regular file, within the design size limit.
+pub fn read_design_link_paths(path: &str) -> Result<Vec<String>> {
+    use serde::Deserialize;
+    /// The part of a design's JSON that names its links' files.
+    #[derive(Deserialize)]
+    struct Links {
+        #[serde(default)]
+        links: BTreeMap<String, Link>,
+    }
+    #[derive(Deserialize)]
+    struct Link {
+        #[serde(default)]
+        path: String,
+    }
+    let mut source = open_regular_file(path)?;
+    let links: Links = if is_container_source(&mut source)? {
+        let mut reader = PackageReader::new(source)?;
+        if drawing::container_kind(&mut reader)? == FileKind::Drawing {
+            return Ok(Vec::new());
+        }
+        // Read where the reader keeps it: the document's bytes are not copied again.
+        let document = reader.document(max_design())?;
+        serde_json::from_slice(&document).map_err(invalid)?
+    } else {
+        let mut bytes = Vec::new();
+        source.take((max_design() as u64).saturating_add(1)).read_to_end(&mut bytes).map_err(invalid)?;
+        if bytes.len() > max_design() {
+            return Err(invalid("design too large"));
+        }
+        serde_json::from_slice(&bytes).map_err(invalid)?
+    };
+    Ok(links.links.into_values().map(|link| link.path).filter(|path| !path.is_empty()).collect())
+}
+
 /// [`read_design_file`] for opening a design: the document, model, signature presence,
 /// provenance records and (with `verify`) the signature check all come from one open file, so
 /// they describe the same bytes.
@@ -2532,7 +2571,14 @@ mod tests {
         let step = "ISO-10303-21;\nHEADER;\nENDSEC;\nDATA;\nENDSEC;\nEND-ISO-10303-21;\n".repeat(64);
         let mut doc = Document::new("Reuse");
         doc.add_feature(
-            FeatureKind::Import { file: "reuse.step".into(), step: step.clone().into(), components: Vec::new(), skip: Vec::new(), records: None },
+            FeatureKind::Import {
+                file: "reuse.step".into(),
+                step: step.clone().into(),
+                components: Vec::new(),
+                skip: Vec::new(),
+                records: None,
+                body_index: None,
+            },
             None,
         )
         .unwrap();
@@ -2551,6 +2597,7 @@ mod tests {
                     components: Vec::new(),
                     skip: Vec::new(),
                     records: None,
+                    body_index: None,
                 },
                 None,
             )
@@ -2649,7 +2696,14 @@ mod tests {
         crate::limits::test_cap::set(Some(1 << 20));
         let step = noise(2_600_000);
         doc.add_feature(
-            FeatureKind::Import { file: "huge.step".into(), step: step.into(), components: Vec::new(), skip: Vec::new(), records: None },
+            FeatureKind::Import {
+                file: "huge.step".into(),
+                step: step.into(),
+                components: Vec::new(),
+                skip: Vec::new(),
+                records: None,
+                body_index: None,
+            },
             None,
         )
         .unwrap();
@@ -2706,7 +2760,14 @@ mod tests {
         let mut doc = Document::new("Deferred source");
         let step = noise(2_600_000);
         doc.add_feature(
-            FeatureKind::Import { file: "large.step".into(), step: step.clone().into(), components: Vec::new(), skip: Vec::new(), records: None },
+            FeatureKind::Import {
+                file: "large.step".into(),
+                step: step.clone().into(),
+                components: Vec::new(),
+                skip: Vec::new(),
+                records: None,
+                body_index: None,
+            },
             None,
         )
         .unwrap();
@@ -3240,7 +3301,14 @@ mod tests {
         let mut doc = Document::new("Native cache");
         let step = noise(2_600_000);
         doc.add_feature(
-            FeatureKind::Import { file: "large.step".into(), step: step.clone().into(), components: Vec::new(), skip: Vec::new(), records: None },
+            FeatureKind::Import {
+                file: "large.step".into(),
+                step: step.clone().into(),
+                components: Vec::new(),
+                skip: Vec::new(),
+                records: None,
+                body_index: None,
+            },
             None,
         )
         .unwrap();
@@ -3343,6 +3411,7 @@ mod tests {
             components: Vec::new(),
             skip: Vec::new(),
             records: Some(records.clone().into()),
+            body_index: None,
         };
         doc.add_feature(kind, None).unwrap();
         let volume = |doc: &Document| {
@@ -3383,7 +3452,14 @@ mod tests {
         let step = solidcraft_kernel::step_export(&[&named], "named").unwrap();
         let mut doc = Document::new("Named colours");
         doc.add_feature(
-            FeatureKind::Import { file: "named.step".into(), step: step.into(), components: Vec::new(), skip: Vec::new(), records: None },
+            FeatureKind::Import {
+                file: "named.step".into(),
+                step: step.into(),
+                components: Vec::new(),
+                skip: Vec::new(),
+                records: None,
+                body_index: None,
+            },
             None,
         )
         .unwrap();
@@ -3496,6 +3572,7 @@ mod tests {
                     components: Vec::new(),
                     skip: Vec::new(),
                     records: None,
+                    body_index: None,
                 },
                 None,
             )
@@ -4425,6 +4502,7 @@ mod tests {
                     components: Vec::new(),
                     skip: Vec::new(),
                     records: None,
+                    body_index: None,
                 },
                 None,
             )
@@ -4599,6 +4677,7 @@ mod tests {
             components: Vec::new(),
             skip: Vec::new(),
             records: Some(records.into()),
+            body_index: None,
         };
         doc.add_feature(kind, Some("Imported block")).unwrap();
         let entries = parts(&write_design_container(&doc).unwrap());
@@ -4722,6 +4801,7 @@ mod tests {
             components: Vec::new(),
             skip: Vec::new(),
             records: Some(records.clone().into()),
+            body_index: None,
         }
     }
 
@@ -5500,7 +5580,14 @@ mod tests {
         let mut doc = Document::new("Bomb");
         let step = format!("ISO-10303-21;{}", " ".repeat(64 << 20));
         doc.add_feature(
-            FeatureKind::Import { file: "bomb.step".into(), step: step.into(), components: Vec::new(), skip: Vec::new(), records: None },
+            FeatureKind::Import {
+                file: "bomb.step".into(),
+                step: step.into(),
+                components: Vec::new(),
+                skip: Vec::new(),
+                records: None,
+                body_index: None,
+            },
             None,
         )
         .unwrap();
@@ -5887,7 +5974,14 @@ mod tests {
         let step = solidcraft_kernel::step_export(&bodies.iter().collect::<Vec<_>>(), "SolidCraft storage benchmark").unwrap();
         let mut doc = Document::new("Generated STEP benchmark");
         doc.add_feature(
-            FeatureKind::Import { file: "generated.step".into(), step: step.into(), components: Vec::new(), skip: Vec::new(), records: None },
+            FeatureKind::Import {
+                file: "generated.step".into(),
+                step: step.into(),
+                components: Vec::new(),
+                skip: Vec::new(),
+                records: None,
+                body_index: None,
+            },
             None,
         )
         .unwrap();
