@@ -57,7 +57,7 @@ report(results)
 try:
     assert command(["git", "rev-parse", SPEC["source_commit"] + "^"]) == SPEC["base"]
     assert command(["git", "rev-parse", SPEC["source_commit"] + "^{tree}"]) == SPEC["source_tree"]
-    allowed = {".github/workflows/codex-23203-stage1-linux.yml", "scripts/ci/codex_23203_stage1.py", "scripts/ci/codex_23203_cases.json"}
+    allowed = {".github/workflows/ci.yml", "scripts/ci/codex_23203_stage1.py", "scripts/ci/codex_23203_cases.json"}
     assert set(command(["git", "diff", "--name-only", SPEC["source_commit"], "HEAD"]).splitlines()) == allowed
     provenance = {
         "base": SPEC["base"], "source_tree": SPEC["source_tree"],
