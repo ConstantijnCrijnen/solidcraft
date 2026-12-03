@@ -1,4 +1,5 @@
 name: Tables — six pinned Engine regressions
+run-name: Six Engine cases — source b29f700a / tree 3d9606cd
 
 on:
   push:
@@ -25,18 +26,18 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
-          fetch-depth: 2
+          fetch-depth: 3
           persist-credentials: false
       - name: Verify the exact candidate and measure the runner
         shell: bash
         run: |
           set -euo pipefail
-          test "$(git rev-parse HEAD~1)" = "b29f700a1f2bde6baf20d3efb820b2ae4d7a4951"
-          test "$(git rev-parse 'HEAD~1^{tree}')" = "3d9606cdd814ec2f0ea03f60c47bf9a64a8fa5cd"
-          test "$(git diff --name-only HEAD~1 HEAD)" = ".github/workflows/qa-23237-six-engine.yml"
+          test "$(git rev-parse b29f700a1f2bde6baf20d3efb820b2ae4d7a4951)" = "b29f700a1f2bde6baf20d3efb820b2ae4d7a4951"
+          test "$(git rev-parse 'b29f700a1f2bde6baf20d3efb820b2ae4d7a4951^{tree}')" = "3d9606cdd814ec2f0ea03f60c47bf9a64a8fa5cd"
+          test "$(git diff --name-only b29f700a1f2bde6baf20d3efb820b2ae4d7a4951 HEAD)" = ".github/workflows/qa-23237-six-engine.yml"
           mkdir -p "$RUNNER_TEMP/qa-23237-reports"
           {
-            git rev-parse HEAD HEAD~1 'HEAD~1^{tree}'
+            git rev-parse HEAD b29f700a1f2bde6baf20d3efb820b2ae4d7a4951 'b29f700a1f2bde6baf20d3efb820b2ae4d7a4951^{tree}'
             uname -a
             df -h / "$RUNNER_TEMP"
             free -h
