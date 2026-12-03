@@ -55,13 +55,13 @@ def report(results, build_error=None):
 results = [{**c, "status": "not_run", "executed_count": 0, "reason": "build not completed"} for c in CASES]
 report(results)
 try:
-    assert command(["git", "rev-parse", "HEAD^^"]) == SPEC["base"]
-    assert command(["git", "rev-parse", command(["git", "rev-parse", "HEAD^"]) + "^{tree}"]) == SPEC["source_tree"]
+    assert command(["git", "rev-parse", SPEC["source_commit"] + "^"]) == SPEC["base"]
+    assert command(["git", "rev-parse", SPEC["source_commit"] + "^{tree}"]) == SPEC["source_tree"]
     allowed = {".github/workflows/codex-23203-stage1-linux.yml", "scripts/ci/codex_23203_stage1.py", "scripts/ci/codex_23203_cases.json"}
-    assert set(command(["git", "diff", "--name-only", "HEAD^", "HEAD"]).splitlines()) == allowed
+    assert set(command(["git", "diff", "--name-only", SPEC["source_commit"], "HEAD"]).splitlines()) == allowed
     provenance = {
         "base": SPEC["base"], "source_tree": SPEC["source_tree"],
-        "source_commit": command(["git", "rev-parse", "HEAD^"]),
+        "source_commit": SPEC["source_commit"],
         "workflow_commit": command(["git", "rev-parse", "HEAD"]),
         "workflow_tree": command(["git", "rev-parse", "HEAD^{tree}"]),
         "cargo": command(["cargo", "--version"]), "rustc": command(["rustc", "-Vv"]),
@@ -75,7 +75,7 @@ try:
     assert provenance["repository"] == "ConstantijnCrijnen/solidcraft"
     assert provenance["runner_os"] == "Linux" and "1.99.1" in provenance["rustc"]
     write("provenance.json", provenance)
-    (OUT / "source.patch").write_text(command(["git", "diff", "--binary", "HEAD^^", "HEAD^"]) + "\n")
+    (OUT / "source.patch").write_text(command(["git", "diff", "--binary", SPEC["source_commit"] + "^", "HEAD^"]) + "\n")
     (OUT / "initial-meminfo.txt").write_text(Path("/proc/meminfo").read_text())
     (OUT / "initial-disk.txt").write_text(command(["df", "-h", ".", os.environ["RUNNER_TEMP"]]) + "\n")
     metadata = subprocess.check_output(["cargo", "metadata", "--locked", "--no-deps", "--format-version", "1"], text=True)

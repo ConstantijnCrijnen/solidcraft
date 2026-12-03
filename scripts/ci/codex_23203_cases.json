@@ -50,5 +50,6 @@
       "package": "solidcraft-doc",
       "name": "eval::cost_tests::native_hole_walls_are_stamped_before_whole_cache_publication"
     }
-  ]
+  ],
+  "source_commit": "35c8fc808014a2f8a1ccca759b514658d7c1369f"
 }

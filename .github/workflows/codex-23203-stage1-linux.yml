@@ -7,7 +7,7 @@ permissions:
   contents: read
 concurrency:
   group: codex-23203-stage1-linux-${{ github.ref }}
-  cancel-in-progress: false
+  cancel-in-progress: true
 jobs:
   stage1:
     if: github.repository == 'ConstantijnCrijnen/solidcraft'
@@ -23,7 +23,7 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
-          fetch-depth: 3
+          fetch-depth: 4
           persist-credentials: false
       - uses: dtolnay/rust-toolchain@1.99.1
       - name: Build libraries and execute exactly seven Doc plus five Engine cases
