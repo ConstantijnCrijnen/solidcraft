@@ -17,6 +17,58 @@ fn run(s: &mut Session, id: &str, p: Value) -> Value {
     }
 }
 
+/// One Thread feature can mark equal-sized cylinders. The maker and size are the same, but
+/// each marking keeps the wall selected in its own body, including after rebuilding a saved design.
+#[test]
+fn cosmetic_threads_keep_the_selected_named_wall_of_each_body() {
+    let mut s = Session::default();
+    let first = run(&mut s, "solid.cylinder", json!({"radius":4,"height":10,"body_name":"First"}))["feature"].as_u64().unwrap();
+    let second = run(&mut s, "solid.cylinder", json!({"base":[30,0,0],"radius":4,"height":10,"body_name":"Second"}))["feature"].as_u64().unwrap();
+    let made = run(&mut s, "solid.thread", json!({"faces":[{"body":"First","point":[4,0,5]},{"body":"Second","point":[34,0,5]}],"designation":"M8"}));
+    let maker = made["feature"].as_u64().unwrap();
+    let check = |session: &Session| {
+        let state = session.model.state();
+        assert_eq!(state.threads.len(), 2);
+        let named = &session.doc.feature(maker).unwrap().face_names;
+        assert_eq!(named.len(), 2);
+        for (body, origin, slot) in [("First", first, 0), ("Second", second, 1)] {
+            let marking = state.threads.iter().find(|t| t.body == body).unwrap();
+            assert_eq!(marking.feature, maker);
+            let wall = marking.wall.as_ref().expect("native marking has exact wall provenance");
+            assert_eq!(wall.origin_feature, origin);
+            assert_eq!(wall.name, named[slot]);
+            assert!(!wall.name.is_empty());
+        }
+        assert_ne!(state.threads[0].wall, state.threads[1].wall);
+    };
+    check(&s);
+    check(&Session::new(solidcraft_doc::Document::from_json(&s.doc.to_json()).unwrap()));
+}
+
+/// Hole's cosmetic marking goes through the same producer as Thread. Its maker is the Hole,
+/// while the named cylindrical wall remains in the original stock's body.
+#[test]
+fn a_tapped_holes_marking_keeps_its_exact_bore_wall() {
+    let mut s = Session::default();
+    let stock = run(&mut s, "solid.box", json!({"length":30,"width":30,"height":12,"body_name":"Plate"}))["feature"].as_u64().unwrap();
+    let hole = run(&mut s, "solid.hole", json!({"position":[15,15,12],"direction":[0,0,-1],"thread":"M8","depth":8}))["feature"].as_u64().unwrap();
+    let check = |session: &Session| {
+        let state = session.model.state();
+        let [marking] = state.threads.as_slice() else { panic!("one cosmetic tapped-hole marking") };
+        assert_eq!((marking.feature, marking.body.as_str()), (hole, "Plate"));
+        let wall = marking.wall.as_ref().expect("tap has exact wall provenance");
+        assert_eq!(wall.origin_feature, stock);
+        assert!(wall.name.starts_with(&format!("F{hole}:bore:")), "{}", wall.name);
+        let body = state.body("Plate").unwrap();
+        let names = solidcraft_doc::naming::face_names(body);
+        let matches: Vec<_> = names.iter().enumerate().filter(|(_, name)| **name == wall.name).collect();
+        assert_eq!(matches.len(), 1);
+        assert!(solidcraft_doc::naming::face_name_exact(body, matches[0].0));
+    };
+    check(&s);
+    check(&Session::new(solidcraft_doc::Document::from_json(&s.doc.to_json()).unwrap()));
+}
+
 /// Volume from the body's mesh: exact for the faceted threaded body, and quicker than a full
 /// measurement of its thousands of faces.
 fn volume(s: &mut Session, b: &str) -> f64 {
@@ -5083,4 +5135,118 @@ fn a_chamfered_internal_thread_in_a_shallow_blind_hole_does_not_cut_the_bottom()
             .count();
         assert_eq!(entry_cones > 0, want_cone, "{label}: expected entry cone={want_cone}, got {entry_cones}");
     }
+}
+
+/// One Hole's two equally sized walls retain their own saved identities; no dimension is placed.
+#[test]
+fn native_thread_wall_references_keep_two_bores_through_reorder_resize_reopen_and_loss() {
+    use solidcraft_doc::drawing::dimension::{ModelFace, Status, ThreadRef};
+
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"length":40,"width":40,"height":20,"body_name":"Plate"}));
+    run(&mut s, "sketch.create", json!({"plane":{"origin":[0,0,20],"x_dir":[1,0,0],"y_dir":[0,1,0]},"name":"ThreadPoints"}));
+    for (id, x) in [("a", 10), ("b", 30)] {
+        run(&mut s, "sketch.point", json!({"point":[x,20],"id":id}));
+    }
+    run(&mut s, "sketch.finish", json!({}));
+    let maker = run(&mut s, "solid.hole", json!({"sketch":"ThreadPoints","points":["a","b"],"thread":"M8","depth":16,"thread_depth":12}))["feature"]
+        .as_u64()
+        .unwrap();
+    let capture = |left: bool| {
+        let state = s.model.state();
+        let thread = state.threads.iter().find(|t| t.feature == maker && (t.axis_point.x < 20.0) == left).unwrap();
+        let wall = thread.wall.as_ref().expect("native bore has exact provenance");
+        ThreadRef {
+            feature: thread.feature,
+            face: ModelFace { body: thread.body.clone(), origin_feature: wall.origin_feature, name: wall.name.clone(), path: vec![] },
+        }
+    };
+    let refs = vec![capture(true), capture(false)];
+    assert_eq!(refs[0].feature, refs[1].feature);
+    assert_eq!(refs[0].face.body, refs[1].face.body);
+    assert_ne!(refs[0].face.name, refs[1].face.name);
+    let original = serde_json::to_string(&refs).unwrap();
+    let check = |session: &Session, refs: &[ThreadRef], size: f64| {
+        for reference in refs {
+            let wall = session.doc.native_thread_wall(&session.model, reference).unwrap();
+            assert_eq!(wall.reference(), reference);
+            assert_eq!(wall.info().feature, maker);
+            assert_eq!(wall.info().major_diameter, size);
+            assert_eq!(wall.info().designation, format!("M{}", size as u32));
+            let body = &wall.state().bodies[wall.body_index()];
+            assert_eq!(solidcraft_doc::naming::face_names(body)[wall.face_index()], reference.face.name);
+            assert!(solidcraft_doc::naming::face_name_exact(body, wall.face_index()));
+        }
+    };
+    check(&s, &refs, 8.0);
+    run(
+        &mut s,
+        "timeline.redefine",
+        json!({"feature":maker,"command":"solid.hole","params":{
+            "sketch":"ThreadPoints","points":["b","a"],"thread":"M10","depth":16,"thread_depth":12
+        }}),
+    );
+    check(&s, &refs, 10.0);
+    let file = std::env::temp_dir().join(format!("solidcraft-native-thread-walls-{}.sc", std::process::id()));
+    let ref_file = file.with_extension("refs.json");
+    std::fs::write(&ref_file, &original).unwrap();
+    run(&mut s, "file.save", json!({"path":file}));
+    let mut opened = Session::default();
+    run(&mut opened, "doc.open", json!({"path":file}));
+    let saved: Vec<ThreadRef> = serde_json::from_slice(&std::fs::read(&ref_file).unwrap()).unwrap();
+    assert_eq!(saved, refs);
+    check(&opened, &saved, 10.0);
+    // Re-evaluation without the saved model cache must produce the same native keys too.
+    check(&Session::new(solidcraft_doc::Document::from_json(&opened.doc.to_json()).unwrap()), &saved, 10.0);
+    run(
+        &mut opened,
+        "timeline.redefine",
+        json!({"feature":maker,"command":"solid.hole","params":{
+            "sketch":"ThreadPoints","points":["b"],"thread":"M10","depth":16,"thread_depth":12
+        }}),
+    );
+    assert!(matches!(opened.doc.native_thread_wall(&opened.model, &saved[0]), Err(Status::Lost(_, _))));
+    check(&opened, &saved[1..], 10.0);
+    assert_eq!(serde_json::to_string(&saved).unwrap(), original, "lost reference keeps its original IDs");
+    run(&mut opened, "file.save", json!({"path":file}));
+    let mut again = Session::default();
+    run(&mut again, "doc.open", json!({"path":file}));
+    assert!(matches!(again.doc.native_thread_wall(&again.model, &saved[0]), Err(Status::Lost(_, _))));
+    check(&again, &saved[1..], 10.0);
+    assert!(again.doc.drawings.is_empty(), "the reference stage creates no visible dimension");
+    let _ = std::fs::remove_file(file);
+    let _ = std::fs::remove_file(ref_file);
+}
+
+/// A definition name never supplies an implicit placement for a part placed twice.
+#[test]
+fn native_thread_wall_references_require_and_keep_explicit_occurrences() {
+    use solidcraft_doc::drawing::dimension::{ModelFace, Status, ThreadRef};
+    let mut s = Session::default();
+    let made = run(&mut s, "component.create", json!({"name":"Screw"}));
+    let first = made["occurrence"].as_u64().unwrap();
+    run(&mut s, "solid.cylinder", json!({"radius":4,"height":20,"body_name":"Shaft"}));
+    run(&mut s, "solid.thread", json!({"face":[4,0,10],"designation":"M8"}));
+    run(&mut s, "component.activate", json!({"component":"root"}));
+    let second = run(&mut s, "occurrence.copy", json!({"occurrence":first,"translate":[30,0,0]}))["occurrence"].as_u64().unwrap();
+    let state = s.model.state();
+    let thread = &state.threads[0];
+    let wall = thread.wall.as_ref().unwrap();
+    let mut reference = ThreadRef {
+        feature: thread.feature,
+        face: ModelFace { body: thread.body.clone(), origin_feature: wall.origin_feature, name: wall.name.clone(), path: vec![] },
+    };
+    assert!(
+        matches!(s.doc.native_thread_wall(&s.model, &reference), Err(Status::Unmeasurable(reason)) if reason.contains("explicit occurrence path"))
+    );
+    reference.face.path = vec![first];
+    let a = s.doc.native_thread_wall(&s.model, &reference).unwrap();
+    reference.face.path = vec![second];
+    let b = s.doc.native_thread_wall(&s.model, &reference).unwrap();
+    assert_eq!(a.reference().face.path, [first]);
+    assert_eq!(b.reference().face.path, [second]);
+    assert_ne!(a.frame(), b.frame());
+    assert_eq!(a.face_index(), b.face_index(), "instances share only the native definition face");
+    reference.face.path = vec![u64::MAX];
+    assert!(s.doc.native_thread_wall(&s.model, &reference).is_err());
 }

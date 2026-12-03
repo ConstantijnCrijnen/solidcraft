@@ -135,12 +135,14 @@ fn linked_cosmetic_threads_keep_their_bodies_placements_and_saved_records() {
     run(&mut source, "file.save", json!({"path": file}));
     let expected = source.world_state().unwrap().threads.clone();
     assert_eq!(expected.len(), 2);
+    assert!(expected.iter().all(|thread| thread.wall.is_some()), "native source walls must be present before import");
     let mut s = Session::default();
     // A name collision must not attach the imported thread to this unrelated body.
     run(&mut s, "solid.box", json!({"length": 1, "width": 1, "height": 1, "body_name": "Stud"}));
     let inserted = run(&mut s, "component.insert_design", json!({"path": file, "translate": [40,0,0]}));
     let feature = inserted["feature"].as_u64().unwrap();
     let component = inserted["component"].as_u64().unwrap();
+    assert!(matches!(&s.doc.feature(feature).unwrap().kind, solidcraft_doc::FeatureKind::Import { .. }));
     assert_eq!(s.model.state().threads.len(), 2, "Insert Design must keep cosmetic threads and threaded holes");
     run(&mut s, "component.insert_design", json!({"path": file, "reuse": true, "translate": [80,0,0]}));
     let check = |s: &Session| {
@@ -156,10 +158,12 @@ fn linked_cosmetic_threads_keep_their_bodies_placements_and_saved_records() {
                 let body = world.bodies.iter().find(|b| b.name == placed.body).unwrap();
                 assert_eq!(s.doc.model_body_component(body), component);
                 assert_ne!(placed.body, "Stud");
+                assert!(placed.wall.is_none(), "an imported marking must not retain the source design's named wall");
                 let mut wanted = original.clone();
                 wanted.feature = feature;
                 wanted.body.clone_from(&placed.body);
                 wanted.axis_point.x += x;
+                wanted.wall = None;
                 assert_eq!(placed, &wanted);
                 assert!(!crate::cosmetic_threads::segments(body, &body.mesh(), &world.threads).is_empty());
             }

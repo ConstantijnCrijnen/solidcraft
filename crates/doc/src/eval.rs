@@ -1423,6 +1423,8 @@ pub struct ModelState {
     pub(crate) origin_frames: OriginFrames,
     /// Cosmetic threads (from Thread features and threaded holes).
     pub threads: Vec<ThreadInfo>,
+    /// Native Hole picks awaiting this feature's exact naming stamp; empty in published states.
+    pending_thread_walls: Vec<thread::PendingThreadWall>,
     pub bodies: Vec<ModelBody>,
     /// Shared between states: a feature that does not change a sketch keeps it as it was.
     pub sketches: Vec<Arc<SolvedSketch>>,
@@ -1564,6 +1566,7 @@ impl ModelState {
             frame_bodies,
             origin_frames,
             threads,
+            pending_thread_walls,
             bodies: _,
             sketches,
             sketch_copies,
@@ -1590,6 +1593,7 @@ impl ModelState {
             frame_bodies: frame_bodies.clone(),
             origin_frames: origin_frames.clone(),
             threads: threads.clone(),
+            pending_thread_walls: pending_thread_walls.clone(),
             bodies,
             sketches: sketches.clone(),
             sketch_copies: sketch_copies.clone(),
@@ -1785,6 +1789,14 @@ impl ModelState {
                     }
                     b.bytes = b.body.retained_bytes();
                 }
+            }
+        }
+        // A native Hole's picks were made before naming. Never repick them from their axes.
+        // Hole has no relative read key, so its whole cached state is captured after this stamp.
+        let picks = std::mem::take(&mut self.pending_thread_walls);
+        if matches!(f.kind, FeatureKind::Hole { modeled: false, thread: Some(_), .. }) {
+            for pick in picks {
+                pick.finish(self, feature);
             }
         }
         // Later features read a sketch's solved geometry: they are keyed by it (to the
@@ -4189,6 +4201,7 @@ fn hash_thread_info(t: &crate::ThreadInfo, h: &mut impl Hasher) {
     let crate::ThreadInfo {
         feature,
         body,
+        wall,
         designation,
         major_diameter,
         radius,
@@ -4205,6 +4218,7 @@ fn hash_thread_info(t: &crate::ThreadInfo, h: &mut impl Hasher) {
     } = t;
     feature.hash(h);
     body.hash(h);
+    wall.hash(h);
     designation.hash(h);
     major_diameter.to_bits().hash(h);
     radius.to_bits().hash(h);
@@ -11020,6 +11034,7 @@ fn join(state: &mut ModelState, tools: Vec<Traced>, target_idx: &[usize]) -> Res
         state.bodies.retain(|b| !absorbed.contains(&b.name));
         for t in state.threads.iter_mut().filter(|t| absorbed.contains(&t.body)) {
             t.body = keep.clone();
+            t.wall = None;
         }
         live.retain(|n| !absorbed.contains(n));
     }
@@ -17709,6 +17724,8 @@ fn copied_threads(st: &ModelState, source: &str, name: &str, feature: u64, m: &M
             let mut copy = t.moved(m).ok_or_else(|| DocError::Invalid("a copied thread's axis cannot be placed".into()))?;
             copy.body = name.to_string();
             copy.feature = feature;
+            // Body/placement propagation is not an exact named-face history map.
+            copy.wall = None;
             if mirror {
                 use crate::thread_forms::ThreadHand;
                 copy.hand = match copy.hand {
@@ -17744,7 +17761,11 @@ fn dedup_threads(st: &mut ModelState) {
     };
     let mut kept: Vec<ThreadInfo> = Vec::with_capacity(st.threads.len());
     for thread in std::mem::take(&mut st.threads) {
-        if !kept.iter().any(|old| same(old, &thread)) {
+        if let Some(old) = kept.iter_mut().find(|old| same(old, &thread)) {
+            if old.feature != thread.feature || old.wall != thread.wall {
+                old.wall = None;
+            }
+        } else {
             kept.push(thread);
         }
     }
@@ -17757,6 +17778,8 @@ fn joined_threads(st: &mut ModelState, sources: &[String], outputs: &[String]) -
         if !sources.contains(&t.body) {
             continue;
         }
+        // A nearest output body does not certify which named wall survived the union.
+        t.wall = None;
         if let [name] = outputs {
             t.body.clone_from(name);
             continue;
@@ -21590,10 +21613,13 @@ fn hole_threads(
             if stop.is_some_and(|s| s <= *lo) {
                 break;
             }
-            threads.push(thread_on(st, id, *wall, &ask)?.info);
+            threads.push(thread_on(st, id, *wall, &ask)?);
         }
         if let Some(depth) = thread_depth {
-            let useful = |t: &ThreadInfo| (t.axis_point + t.axis * t.start - p).dot(dir).max((t.axis_point + t.axis * t.end - p).dot(dir));
+            let useful = |on: &thread::ThreadOn| {
+                let t = &on.info;
+                (t.axis_point + t.axis * t.start - p).dot(dir).max((t.axis_point + t.axis * t.end - p).dot(dir))
+            };
             let available = threads.last().map_or(0.0, |t| useful(t) - first);
             if depth > available + 1e-9 {
                 return Err(DocError::Invalid(format!(
@@ -21605,8 +21631,9 @@ fn hole_threads(
             // Stop `depth` past the first wall's start in the drilling direction,
             // independently of the wall probe's position and the cylinder surface's
             // axis orientation.
-            if let (Some(t), Some(s)) = (threads.last_mut(), stop) {
-                let past = useful(t) - s;
+            if let (Some(on), Some(s)) = (threads.last_mut(), stop) {
+                let past = useful(on) - s;
+                let t = &mut on.info;
                 if past > 0.0 {
                     if dir.dot(t.axis) > 0.0 {
                         t.end -= past;
@@ -21658,7 +21685,9 @@ fn hole_threads(
         let done = plan(st, p, walls).and_then(|t| match t {
             Tapped::Cut(on) => on.into_iter().try_for_each(|o| thread::cut(st, o, (crate::thread_forms::ThreadTip::None, None, None)).map(drop)),
             Tapped::Listed(threads) => {
-                st.threads.extend(threads);
+                for on in threads {
+                    on.append_cosmetic(st, !copy && id == src.id);
+                }
                 Ok(())
             }
         });
@@ -21715,13 +21744,13 @@ fn hole_threads_copies(
 
 enum Tapped {
     Cut(Vec<thread::ThreadOn>),
-    Listed(Vec<ThreadInfo>),
+    Listed(Vec<thread::ThreadOn>),
 }
 
 #[path = "eval_thread.rs"]
 mod thread;
 use thread::thread_on;
-pub use thread::{THREAD_OFFSET_NEGATIVE, THREAD_OFFSET_WITH_TIP, ThreadInfo, suggested_thread, suggested_thread_in};
+pub use thread::{THREAD_OFFSET_NEGATIVE, THREAD_OFFSET_WITH_TIP, ThreadInfo, ThreadWall, suggested_thread, suggested_thread_in};
 
 /// Height above `plane` (along its normal) of the object at `p` as seen from `centre`: the face
 /// there if it is planar and parallel (its plane), else where a ray from `centre` along the
@@ -25211,6 +25240,8 @@ fn eval_feature_kind(
                     let mut thread = record.clone();
                     thread.feature = f.id;
                     thread.body.clone_from(&name);
+                    // A linked body's source names belong to the other design, not this import.
+                    thread.wall = None;
                     st.threads.push(thread);
                 }
                 st.bodies.push(ModelBody::traced_new(name, b, f.id));

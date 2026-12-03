@@ -359,6 +359,62 @@ pub struct ModelEdge {
     pub path: Vec<u64>,
 }
 
+/// A native cosmetic thread's maker and named wall, scoped to the chosen model source.
+/// The maker is distinct from the feature that created the wall's body.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ThreadRef {
+    pub feature: u64,
+    pub face: ModelFace,
+}
+
+impl ThreadRef {
+    /// Validate the saved identity before looking up a feature, body or occurrence.
+    pub fn validate(&self) -> Result<()> {
+        require(self.feature != 0, || "a thread reference names the feature that made it".into())?;
+        check_face(&self.face)
+    }
+}
+
+/// A transient native wall lookup pinned to the model state used to resolve it.
+/// This owns no new saved identity and makes no geometry, visibility or layout assertion.
+#[derive(Clone)]
+pub struct NativeThreadWall {
+    state: Arc<ModelState>,
+    body: usize,
+    face: usize,
+    frame: Mat,
+    info: crate::ThreadInfo,
+    reference: ThreadRef,
+}
+
+impl NativeThreadWall {
+    /// The native model snapshot whose current body/face indices this result uses.
+    pub fn state(&self) -> &Arc<ModelState> {
+        &self.state
+    }
+    /// Index of the current native body definition in that state.
+    pub fn body_index(&self) -> usize {
+        self.body
+    }
+    /// Current B-rep face index; never save this in place of the named reference.
+    pub fn face_index(&self) -> usize {
+        self.face
+    }
+    /// The current frame of this exact occurrence, from the existing body-frame lookup.
+    pub fn frame(&self) -> &Mat {
+        &self.frame
+    }
+    /// The unique current marking of the native feature and named wall.
+    pub fn info(&self) -> &crate::ThreadInfo {
+        &self.info
+    }
+    /// The unchanged named reference, including its requested occurrence path.
+    pub fn reference(&self) -> &ThreadRef {
+        &self.reference
+    }
+}
+
 /// A face of a body, by its persistent name, as [`ModelEdge`] names an edge.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -745,6 +801,27 @@ pub enum CornerPick {
 }
 
 impl Document {
+    /// Resolve one native cosmetic thread wall on this design's evaluated model.
+    /// The caller supplies the chosen view's source Document/Model pair; an Engine source
+    /// snapshot must separately prove source identity and freshness. This uses the same
+    /// identity policy without asking for geometry, side lines or annotation layout.
+    pub fn native_thread_wall(&self, model: &Model, reference: &ThreadRef) -> std::result::Result<NativeThreadWall, Status> {
+        reference.validate().map_err(|e| Status::Unmeasurable(e.to_string()))?;
+        if !model.is_current(self) {
+            return Err(Status::Unmeasurable("the native thread model is not current for this design".into()));
+        }
+        let lookup = Lookup::new(self, model);
+        let wall = lookup.thread_wall(reference)?;
+        Ok(NativeThreadWall {
+            state: lookup.state.clone(),
+            body: wall.body,
+            face: wall.face,
+            frame: wall.frame,
+            info: wall.info.clone(),
+            reference: reference.clone(),
+        })
+    }
+
     /// The edge `pick` names on `model` (this design's), on a body placed through the occurrences
     /// `path`, as a dimension saves it: its body, the feature that made the body, and its
     /// persistent name. A point must be on exactly one edge.
@@ -1071,6 +1148,13 @@ struct OnSurface {
     /// The kernel's tolerance for faces on one surface of the body.
     tol: f64,
     exact: bool,
+}
+
+struct ThreadWallLookup<'a> {
+    body: usize,
+    face: usize,
+    frame: Mat,
+    info: &'a crate::ThreadInfo,
 }
 
 /// The cylinder a face lies on as the model has it now ([`Lookup::on_cylinder`]).
@@ -1673,6 +1757,62 @@ impl<'a> Lookup<'a> {
         Ok(Found::new(measured, points, on.exact))
     }
 
+    /// The shared native-maker/name/marking policy, before any measurement geometry.
+    fn thread_wall(&self, reference: &ThreadRef) -> std::result::Result<ThreadWallLookup<'_>, Status> {
+        let face = &reference.face;
+        let maker = self
+            .doc
+            .feature(reference.feature)
+            .ok_or_else(|| Status::lost(format!("thread-making feature {} no longer exists", reference.feature)))?;
+        if matches!(&maker.kind, crate::FeatureKind::Import { .. }) {
+            return Err(Status::Unmeasurable(
+                "linked thread references are not supported: the original thread-making feature is not retained".into(),
+            ));
+        }
+        if maker.suppressed {
+            return Err(Status::Suppressed);
+        }
+        if self.model.results.iter().any(|r| r.id == reference.feature && r.skipped) {
+            return Err(Status::Suppressed);
+        }
+        if let Some(error) = self.model.results.iter().find(|r| r.id == reference.feature).and_then(|r| r.error.clone()) {
+            return Err(Status::Failed(error));
+        }
+        match &maker.kind {
+            crate::FeatureKind::Thread { modeled: false, .. } | crate::FeatureKind::Hole { modeled: false, thread: Some(_), .. } => {}
+            crate::FeatureKind::Thread { modeled: true, .. } | crate::FeatureKind::Hole { modeled: true, .. } => {
+                return Err(Status::Unmeasurable("a modelled thread has no native cosmetic wall reference".into()));
+            }
+            _ => return Err(Status::lost("the referenced feature no longer makes a native cosmetic thread")),
+        }
+        if self.state.bodies.iter().filter(|body| body.name == face.body && body.feature == face.origin_feature).count() > 1 {
+            return Err(Status::Unmeasurable("the native thread body is not unique".into()));
+        }
+        let (body_index, frame) = self.body(&face.body, face.origin_feature, &face.path)?;
+        let body = self.state.bodies.get(body_index).ok_or_else(|| Status::lost("the threaded body no longer exists"))?;
+        if face.path.is_empty() && self.doc.model_body_component(body) != 0 {
+            return Err(Status::Unmeasurable("a native thread in a component needs an explicit occurrence path".into()));
+        }
+        // No stem fallback and no gathering of coaxial faces: these are a wall's identity.
+        let index = exact_thread_wall_index(body, &face.name)?;
+        let records: Vec<_> = self.state.threads.iter().filter(|t| t.feature == reference.feature && t.body == face.body).collect();
+        let mut matching = records
+            .iter()
+            .copied()
+            .filter(|t| t.wall.as_ref().is_some_and(|wall| wall.origin_feature == face.origin_feature && wall.name == face.name));
+        let info = match matching.next() {
+            Some(info) => info,
+            None if records.iter().any(|t| t.wall.is_none()) => {
+                return Err(Status::Unmeasurable("the thread record has no exact named-wall provenance".into()));
+            }
+            None => return Err(Status::lost("the referenced feature no longer threads this wall")),
+        };
+        if matching.next().is_some() {
+            return Err(Status::Unmeasurable("more than one thread record names this wall".into()));
+        }
+        Ok(ThreadWallLookup { body: body_index, face: index, frame, info })
+    }
+
     /// The diameter of the whole cylinder `face` lies on, between its two silhouettes on the view
     /// through `basis`: both must lie on the body's faces on that cylinder, so a fillet's quarter
     /// round is refused. Its points are the silhouettes' ends.
@@ -1774,6 +1914,20 @@ fn axis_refusal(why: solidcraft_kernel::affine::AxisRefusal) -> DocError {
         }
         .into(),
     )
+}
+
+fn exact_thread_wall_index(body: &ModelBody, name: &str) -> std::result::Result<usize, Status> {
+    let names = face_names(body);
+    let indices: Vec<usize> = names.iter().enumerate().filter(|(_, candidate)| candidate.as_str() == name).map(|(i, _)| i).collect();
+    let index = match indices.as_slice() {
+        [index] => *index,
+        [] => return Err(Status::lost(format!("thread wall `{}` no longer exists", name))),
+        _ => return Err(Status::Ambiguous(face_candidates(body, &indices))),
+    };
+    if index >= body.body.face_count() || !crate::naming::face_name_exact(body, index) {
+        return Err(Status::Unmeasurable("the thread wall has no exact persistent history".into()));
+    }
+    Ok(index)
 }
 
 /// The faces of `b` that `name` finds: the ones with that name, else the pieces of it; and whether

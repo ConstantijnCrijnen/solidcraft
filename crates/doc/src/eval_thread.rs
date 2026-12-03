@@ -12,11 +12,30 @@ use super::*;
 use crate::thread_forms::{self as forms, ScrewThread, SteepFlank, ThreadGroove, ThreadGroup, ThreadHand, ThreadItem, ThreadTip};
 use solidcraft_kernel::threads::TipStandard;
 
+/// The exact named face selected when a native cosmetic thread is evaluated. Its body is
+/// [`ThreadInfo::body`]; this origin is the body's maker, not the Thread or Hole feature.
+#[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ThreadWall {
+    pub origin_feature: u64,
+    pub name: String,
+}
+
+impl ThreadWall {
+    pub(crate) fn valid_name(name: &str) -> bool {
+        !name.is_empty() && name.len() <= crate::config::MAX_REFERENCE_NAME_BYTES && !name.chars().any(char::is_control)
+    }
+}
+
 /// A cosmetic thread: on which cylinder, its thread, and the threaded part of the axis.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct ThreadInfo {
     pub feature: u64,
     pub body: String,
+    /// The picked wall's verified history name; absent in older markings or where the name is
+    /// unknown. It is never inferred from the cylinder's position or diameter.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub wall: Option<ThreadWall>,
     /// The thread's designation: a Unified callout as written, in single spaces and capitals
     /// (`0.25-32 UNEF-3A`); one that gives its lead as written (`Tr40x14(P7)`); else the thread
     /// service's spelling of the size, with the class and hand written after it (`M8x1.25-5g6g`
@@ -63,6 +82,7 @@ impl ThreadInfo {
             let ThreadInfo {
                 feature: _,
                 body: _,
+                wall: _,
                 designation: _,
                 major_diameter,
                 radius,
@@ -81,6 +101,7 @@ impl ThreadInfo {
         };
         self.feature == other.feature
             && self.body == other.body
+            && self.wall == other.wall
             && self.designation == other.designation
             && self.internal == other.internal
             && self.series == other.series
@@ -189,9 +210,52 @@ enum End {
     Inside,
 }
 
+/// An exact native pick kept only until the feature's naming stamp.
+#[derive(Clone, Debug)]
+struct PickedThreadWall {
+    body: kernel::Body,
+    origin_feature: u64,
+    face: usize,
+}
+
+/// The selected face and the exact appended marking it belongs to; never saved or cached.
+#[derive(Clone, Debug)]
+pub(super) struct PendingThreadWall {
+    slot: usize,
+    marking: ThreadInfo,
+    picked: PickedThreadWall,
+}
+
+impl PendingThreadWall {
+    pub(super) fn finish(self, state: &mut ModelState, feature: u64) {
+        let Some(marking) = state.threads.get(self.slot) else { return };
+        if marking.feature != feature || !marking.same_bits(&self.marking) {
+            return;
+        }
+        let mut bodies = state
+            .bodies
+            .iter()
+            .filter(|body| body.name == marking.body && body.feature == self.picked.origin_feature && body.body.same(&self.picked.body));
+        let Some(body) = bodies.next() else { return };
+        if bodies.next().is_some() || self.picked.face >= body.body.face_count() || !crate::naming::face_name_exact(body, self.picked.face) {
+            return;
+        }
+        let names = crate::naming::face_names(body);
+        let Some(name) = names.get(self.picked.face).filter(|name| ThreadWall::valid_name(name)) else { return };
+        if names.iter().filter(|other| *other == name).count() != 1 {
+            return;
+        }
+        let wall = ThreadWall { origin_feature: body.feature, name: name.clone() };
+        if let Some(marking) = state.threads.get_mut(self.slot) {
+            marking.wall = Some(wall);
+        }
+    }
+}
+
 /// A thread resolved on its face.
 pub(super) struct ThreadOn {
     pub info: ThreadInfo,
+    picked_wall: Option<PickedThreadWall>,
     /// The thread as the thread service reads it.
     thread: ScrewThread,
     /// Its groove on the face's side, as the service gives it: a modelled thread's at the middle of
@@ -305,6 +369,15 @@ impl FaceEnds<'_> {
     }
 }
 
+impl ThreadOn {
+    pub(super) fn append_cosmetic(self, state: &mut ModelState, native_hole: bool) {
+        if native_hole && let Some(picked) = self.picked_wall {
+            state.pending_thread_walls.push(PendingThreadWall { slot: state.threads.len(), marking: self.info.clone(), picked });
+        }
+        state.threads.push(self.info);
+    }
+}
+
 /// A thread on the cylindrical face at `p`: its size, and the part of the face it runs over.
 pub(super) fn thread_on(st: &ModelState, feature: u64, p: Vec3, ask: &ThreadAsk) -> Result<ThreadOn> {
     thread_on_in(st, feature, None, p, ask)
@@ -318,7 +391,7 @@ pub(super) fn thread_on_in(st: &ModelState, feature: u64, component: Option<u64>
     // The component's own bodies are searched first; the others only when none of its own has
     // a face there (each body searched is tessellated).
     let own = |b: &ModelBody| component.is_some_and(|c| b.component == c);
-    let search = |want_own: bool| -> Vec<(usize, kernel::CylinderFace)> {
+    let search = |want_own: bool| -> Vec<(usize, usize, kernel::CylinderFace)> {
         st.bodies
             .iter()
             .enumerate()
@@ -326,7 +399,7 @@ pub(super) fn thread_on_in(st: &ModelState, feature: u64, component: Option<u64>
             .filter_map(|(i, b)| {
                 #[cfg(test)]
                 super::cost_tests::count(|c| c.cylinder_search += 1);
-                kernel::cylinder_face_at(&b.body, p).map(|c| (i, c))
+                kernel::cylinder_face_at_indexed(&b.body, p).map(|(face, c)| (i, face, c))
             })
             .collect()
     };
@@ -334,11 +407,11 @@ pub(super) fn thread_on_in(st: &ModelState, feature: u64, component: Option<u64>
     if found.is_empty() {
         found = search(false);
     }
-    let (bi, cyl) = found
+    let (bi, face_index, cyl) = found
         .into_iter()
         .min_by(|a, b| {
             let dist = |c: &kernel::CylinderFace| ((p - c.axis_point - c.axis * (p - c.axis_point).dot(c.axis)).len() - c.radius).abs();
-            dist(&a.1).total_cmp(&dist(&b.1))
+            dist(&a.2).total_cmp(&dist(&b.2))
         })
         .ok_or_else(|| DocError::Invalid("no cylindrical face there to thread".into()))?;
     let mb = st.bodies.get(bi).ok_or_else(|| DocError::Invalid("threaded body".into()))?;
@@ -350,6 +423,14 @@ pub(super) fn thread_on_in(st: &ModelState, feature: u64, component: Option<u64>
         Some((start, end)) => kernel::CylinderFace { start, end, ..cyl },
         None => cyl,
     };
+    // This names only the picked face, never all pieces of a joined axial span or their ink.
+    let wall = (!ask.modeled && !ask.tapped && crate::naming::face_name_exact(mb, face_index))
+        .then(|| crate::naming::face_names(mb).get(face_index).filter(|name| ThreadWall::valid_name(name)).cloned())
+        .flatten()
+        .map(|name| ThreadWall { origin_feature: mb.feature, name });
+
+    let picked_wall = (ask.tapped && !ask.modeled).then(|| PickedThreadWall { body: mb.body.clone(), origin_feature: mb.feature, face: face_index });
+
     let dia = cyl.radius * 2.0;
     let place = if cyl.internal { "hole" } else { "shaft" };
     // The thread: its designation as the thread service reads it (a tapped hole's one a hole
@@ -662,6 +743,7 @@ pub(super) fn thread_on_in(st: &ModelState, feature: u64, component: Option<u64>
     let info = ThreadInfo {
         feature,
         body: mb.name.clone(),
+        wall,
         designation: kept,
         major_diameter: major,
         radius: cyl.radius,
@@ -689,6 +771,7 @@ pub(super) fn thread_on_in(st: &ModelState, feature: u64, component: Option<u64>
     let taper_start = groove.filter(|_| taper).map(|g| kernel::threads::groove_start_major(&g));
     Ok(ThreadOn {
         info,
+        picked_wall,
         thread,
         groove,
         taper: taper_start,
@@ -1599,7 +1682,21 @@ fn cut_with_flanks(
     continuous_flanks: bool,
 ) -> Result<Option<String>> {
     let groove = modelled_groove(&on)?;
-    let ThreadOn { info: t, thread, groove: _, taper: taper_start, cyl, ends, steep, ease, from: from_side, size, narrow, shoulder_unchecked } = on;
+    let ThreadOn {
+        info: t,
+        picked_wall: _,
+        thread,
+        groove: _,
+        taper: taper_start,
+        cyl,
+        ends,
+        steep,
+        ease,
+        from: from_side,
+        size,
+        narrow,
+        shoulder_unchecked,
+    } = on;
     // The service's drill, which a refusal of an internal thread advises.
     let drill = if t.internal { thread.tap_drill().ok() } else { None };
     let i = st.bodies.iter().position(|b| b.name == t.body).ok_or_else(|| DocError::Invalid("threaded body".into()))?;

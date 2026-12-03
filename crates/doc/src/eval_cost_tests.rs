@@ -977,6 +977,7 @@ fn deleting_an_early_import_keeps_later_independent_imports() {
     doc.feature_mut(feat_d).unwrap().link_threads = vec![vec![ThreadInfo {
         feature: 0,
         body: String::new(),
+        wall: None,
         designation: "M8".into(),
         major_diameter: 8.0,
         radius: 4.0,
@@ -2439,6 +2440,7 @@ fn placed_parts(comps: usize, bodies: usize, sketches: usize, taps: usize, copie
             st.threads.push(ThreadInfo {
                 feature,
                 body,
+                wall: None,
                 designation: "M6".into(),
                 major_diameter: 6.0,
                 radius: 3.0,
@@ -5803,6 +5805,7 @@ fn multi_target_join_batches_bridging_tool_with_threads_and_lineage() {
     assert!(model.results.iter().all(|r| r.error.is_none()), "{:?}", model.results.iter().find(|r| r.error.is_some()));
     assert_eq!(model.state().threads.len(), 1);
     assert_eq!(model.state().threads[0].body, "B");
+    assert!(model.state().threads[0].wall.is_some());
     let before_sum = volume(&model, "A") + volume(&model, "B") + volume(&model, "C");
 
     // One bar spanning from A across B into C merges all three into A in one batched union.
@@ -5829,6 +5832,7 @@ fn multi_target_join_batches_bridging_tool_with_threads_and_lineage() {
     assert!((volume(&model, "A") - (before_sum + 720.0)).abs() < 1e-4, "{}", volume(&model, "A"));
     assert_eq!(st.threads.len(), 1);
     assert_eq!(st.threads[0].body, "A", "thread on absorbed B must move to A");
+    assert!(st.threads[0].wall.is_none(), "body reassignment is not a verified wall remap");
     assert!((0..st.bodies[0].body.face_count()).all(|i| crate::naming::face_name_exact(&st.bodies[0], i)));
 
     // A chain of two overlapping tools in one pattern feature: copy 1 extends A, copy 2 meets
@@ -7578,6 +7582,7 @@ fn eval_key_distinguishes_threads_components_and_body_names() {
     //    unrelated `Other` changes `reads` only.
     let sample_thread = |body: &str, designation: &str| ThreadInfo {
         feature: 99,
+        wall: None,
         body: body.into(),
         designation: designation.into(),
         major_diameter: 8.0,
@@ -7609,6 +7614,26 @@ fn eval_key_distinguishes_threads_components_and_body_names() {
     let k_target_fine = eval_key(&doc, &with_target_thread);
     assert_ne!(k_target_fine.0, k_target_m8.0);
     assert_ne!(k_target_fine.1, k_target_m8.1);
+
+    // Wall provenance alone participates in the same read/relative cache scope.
+    for (body, state) in [("Target", &with_target_thread), ("Other", &with_other_thread)] {
+        let before = eval_key(&doc, state);
+        let mut named = state.clone();
+        named.threads[0].wall = Some(crate::ThreadWall { origin_feature: 42, name: "exact-wall-a".into() });
+        let first = eval_key(&doc, &named);
+        assert_ne!(first.0, before.0, "{body}: reads includes wall provenance");
+        assert_eq!(first.1 != before.1, body == "Target");
+        for wall in [
+            crate::ThreadWall { origin_feature: 43, name: "exact-wall-a".into() },
+            crate::ThreadWall { origin_feature: 42, name: "exact-wall-b".into() },
+        ] {
+            let mut changed = named.clone();
+            changed.threads[0].wall = Some(wall);
+            let after = eval_key(&doc, &changed);
+            assert_ne!(after.0, first.0);
+            assert_eq!(after.1 != first.1, body == "Target");
+        }
+    }
 
     // 2. Component ancestry changes: renaming `Grand` (depth 2 ancestor) or `Child` changes
     //    `relative`; renaming an unrelated sibling does not.
@@ -10635,6 +10660,112 @@ fn cross_component_thin_extrude_recomputes_and_matches_fresh() {
     assert_body_matches_fresh(&model, &fresh, &body_name);
 }
 
+/// A native Hole certifies the face it actually picked only after naming, never by repicking.
+/// Hole has no relative/prefetch read key: its complete cached state is saved after stamp.
+#[test]
+fn native_hole_walls_are_stamped_before_whole_cache_publication() {
+    for count in [1, 2] {
+        let mut doc = Document::new("native wall stamp");
+        block(&mut doc, "Plate", Vec3::new(0.0, 0.0, -10.0), [40.0, 30.0, 10.0]);
+        let mut sketch = Sketch::new();
+        sketch.add_point(Vec2::new(10.0, 10.0), Some("a")).unwrap();
+        sketch.add_point(Vec2::new(30.0, 10.0), Some("b")).unwrap();
+        let sketch = doc.add_feature(FeatureKind::Sketch { plane: PlaneRef::Origin { name: "XY".into() }, sketch }, None).unwrap();
+        let mut hole = m8_hole(Vec3::new(10.0, 10.0, 0.0), false);
+        if let FeatureKind::Hole { points, thread, thread_depth, .. } = &mut hole {
+            *points = Some(crate::SketchPoints {
+                sketch: SketchId(sketch),
+                ids: ["a", "b"].into_iter().take(count).map(str::to_string).collect(),
+                flip: false,
+                single: false,
+                legacy_face_roles: false,
+            });
+            *thread = Some("M8".into());
+            *thread_depth = Some("6".into());
+        }
+        let maker = doc.add_feature(hole, None).unwrap();
+        let model = built(&doc);
+        let f = doc.feature(maker).unwrap();
+        let before = model.state_before(maker);
+        assert!(f.reads(&doc, &before).is_none(), "native Hole must not publish a pre-stamp relative/prefetched change");
+        let vals = super::evaluation_values(&doc).0;
+        let mut raw = (*before).clone();
+        for body in &mut raw.bodies {
+            body.made = crate::lineage::Made::Before;
+        }
+        super::eval_feature(
+            &doc,
+            &vals,
+            f,
+            &mut raw,
+            &mut None,
+            &mut None,
+            &mut None,
+            false,
+            None,
+            None,
+            None,
+            &super::ReplayHistory { doc: &doc, results: &[], empty: &model.empty },
+            None,
+        )
+        .unwrap();
+        assert_eq!(raw.threads.len(), count);
+        assert_eq!(raw.pending_thread_walls.len(), count);
+        assert!(raw.threads.iter().all(|t| t.wall.is_none()));
+        assert!(raw.bodies.iter().all(|b| b.names.origin.is_none()));
+        let picks = raw.pending_thread_walls.clone();
+        let picked_bodies: Vec<_> = raw.bodies.iter().map(|b| b.body.clone()).collect();
+        raw.stamp(&doc, &before, &super::naming_feature(&vals, f), 123, Vec::new());
+        assert!(raw.pending_thread_walls.is_empty());
+        assert_eq!(raw.threads, model.state().threads);
+        for (i, t) in raw.threads.iter().enumerate() {
+            let wall = t.wall.as_ref().expect("native exact wall after stamp");
+            let body = raw.body(&t.body).unwrap();
+            assert!(picked_bodies.iter().any(|picked| body.body.same(picked)));
+            let names = crate::naming::face_names(body);
+            let faces: Vec<_> = names.iter().enumerate().filter(|(_, name)| **name == wall.name).collect();
+            assert_eq!(faces.len(), 1);
+            assert!(crate::naming::face_name_exact(body, faces[0].0));
+            assert!(wall.name.contains(if i == 0 { "point:a" } else { "point:b" }), "{}", wall.name);
+        }
+        if count == 2 {
+            assert_ne!(raw.threads[0].wall, raw.threads[1].wall);
+        }
+        // Same ids and a replacement body must never authorize the retained face index.
+        let mut foreign = raw.clone();
+        for t in &mut foreign.threads {
+            t.wall = None;
+        }
+        foreign.bodies[0].body = kernel::box_solid(Vec3::new(0.0, 0.0, -10.0), Vec3::new(40.0, 30.0, 0.0)).unwrap();
+        for pick in picks.clone() {
+            pick.finish(&mut foreign, maker);
+        }
+        assert!(foreign.threads.iter().all(|t| t.wall.is_none()));
+        // Even the same body cannot attach a pick to a different marking at that slot.
+        let mut other_marking = raw.clone();
+        for t in &mut other_marking.threads {
+            t.wall = None;
+            t.major_diameter = 10.0;
+        }
+        for pick in picks {
+            pick.finish(&mut other_marking, maker);
+        }
+        assert!(other_marking.threads.iter().all(|t| t.wall.is_none()));
+        let mut cached = Model { cache: model.cache.clone(), ..Model::new() };
+        cached.evaluate(&doc);
+        assert_eq!(cached.last_recomputed, 0);
+        assert_eq!(cached.last_restored, doc.features.len());
+        assert_eq!(cached.state().threads, raw.threads);
+        assert!(cached.state().pending_thread_walls.is_empty());
+        let mut primed = Model::new();
+        primed.prime(&model);
+        primed.evaluate(&doc);
+        assert_eq!(primed.last_recomputed, 0);
+        assert_eq!(primed.state().threads, raw.threads);
+        assert!(primed.state().pending_thread_walls.is_empty());
+    }
+}
+
 /// Cosmetic tapped holes follow body copies; replaying the hole creates only one per instance.
 #[test]
 fn cosmetic_threads_follow_body_patterns_and_mirrors() {
@@ -10648,6 +10779,7 @@ fn cosmetic_threads_follow_body_patterns_and_mirrors() {
         }
         doc.add_feature(hole, None).unwrap();
         let seed = built(&doc).state().threads[0].clone();
+        assert!(seed.wall.is_some(), "native source wall is known before copying");
         let kind = if mirror {
             FeatureKind::Mirror {
                 features: Vec::new(),
@@ -10675,6 +10807,11 @@ fn cosmetic_threads_follow_body_patterns_and_mirrors() {
         assert_eq!(state.threads.len(), if mirror { 2 } else { 3 });
         for (k, t) in state.threads.iter().enumerate() {
             assert!(state.body(&t.body).is_some());
+            if join || k > 0 {
+                assert!(t.wall.is_none(), "copies/unions do not certify an exact wall");
+            } else {
+                assert_eq!(t.wall, seed.wall, "untouched native source keeps its provenance");
+            }
             assert_eq!(t.feature, if k == 0 { seed.feature } else { id });
             let x = if mirror && k > 0 { -seed.axis_point.x } else { seed.axis_point.x + k as f64 * spacing as f64 };
             assert!((t.axis_point.x - x).abs() < 1e-8);
@@ -10904,6 +11041,29 @@ fn combined_mirror_thread_dedup_preserves_distinct_markings() {
     state.threads.extend(variants);
     super::dedup_threads(&mut state);
     assert_eq!(state.threads.len(), 8);
+    let known = seed.wall.clone().expect("native source has exact provenance");
+    for (feature, wall) in [
+        (seed.feature, Some(known.clone())),
+        (seed.feature + 1, Some(known.clone())),
+        (seed.feature, Some(crate::ThreadWall { origin_feature: known.origin_feature + 1, ..known.clone() })),
+        (seed.feature, Some(crate::ThreadWall { name: format!("{}-other", known.name), ..known.clone() })),
+        (seed.feature, None),
+    ] {
+        for reverse in [false, true] {
+            let mut other = seed.clone();
+            other.feature = feature;
+            other.wall = wall.clone();
+            state.threads = if reverse { vec![other, seed.clone()] } else { vec![seed.clone(), other] };
+            super::dedup_threads(&mut state);
+            assert_eq!(state.threads.len(), 1, "provenance changes no geometric dedup count");
+            let agrees = feature == seed.feature && wall == seed.wall;
+            assert_eq!(state.threads[0].wall, agrees.then(|| known.clone()));
+            state.threads.push(seed.clone());
+            super::dedup_threads(&mut state);
+            assert_eq!(state.threads.len(), 1);
+            assert_eq!(state.threads[0].wall, agrees.then(|| known.clone()), "later known record cannot upgrade a conflict");
+        }
+    }
 }
 
 /// A hole along a world axis beside a wall of the part it drills reads how high the part rises

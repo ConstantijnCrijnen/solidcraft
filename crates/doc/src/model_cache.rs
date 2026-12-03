@@ -38,6 +38,7 @@ fn same_marking(a: &ThreadInfo, b: &ThreadInfo) -> bool {
         let ThreadInfo {
             feature: _,
             body: _,
+            wall: _,
             designation: _,
             major_diameter,
             radius,
@@ -56,6 +57,7 @@ fn same_marking(a: &ThreadInfo, b: &ThreadInfo) -> bool {
     };
     a.feature == b.feature
         && a.body == b.body
+        && a.wall == b.wall
         && a.designation == b.designation
         && a.internal == b.internal
         && a.series == b.series
@@ -1060,6 +1062,14 @@ impl SavedModel {
         }
         let mut threads = Vec::new();
         for t in list("threads")? {
+            // Bound saved wall text before cloning it; legacy records have no provenance.
+            match t.get("wall") {
+                None | Some(Json::Null) => {}
+                Some(wall)
+                    if wall.get("origin_feature").and_then(Json::as_u64).is_some_and(|id| id != 0)
+                        && wall.get("name").and_then(Json::as_str).is_some_and(crate::ThreadWall::valid_name) => {}
+                Some(_) => return Err(bad("saved model: native thread wall")),
+            }
             threads.push(serde_json::from_value::<ThreadInfo>(t.clone()).map_err(|_| bad("saved model: tap marking"))?);
         }
         // Bound the whole table before decoding any point lists, including unused entries.
@@ -1113,7 +1123,8 @@ impl SavedModel {
         // Running totals of what each marking costs to clone (its items and text), by place.
         let mut thread_weight = vec![0usize];
         for t in &threads {
-            let w = 1usize.saturating_add((t.body.len().saturating_add(t.designation.len())) / 64);
+            let text = t.body.len().saturating_add(t.designation.len()).saturating_add(t.wall.as_ref().map_or(0, |wall| wall.name.len()));
+            let w = 1usize.saturating_add(text / 64);
             thread_weight.push(thread_weight.last().copied().unwrap_or(0).saturating_add(w));
         }
         let records = list("states")?;
@@ -1183,6 +1194,7 @@ impl SavedModel {
                 named_faces.insert(*feature, points.clone());
             }
             let mut st = ModelState {
+                pending_thread_walls: Vec::new(),
                 frame_bodies: Default::default(),
                 dogbones: Default::default(),
                 origin_frames: origin_frames.clone(),
@@ -1950,6 +1962,45 @@ mod tests {
     use super::*;
     use solidcore_record::Vec2;
     use solidcraft_sketch::Sketch;
+
+    #[test]
+    fn cosmetic_thread_wall_identity_changes_the_cached_marking() {
+        let marking = ThreadInfo {
+            feature: 3,
+            body: "Shaft".into(),
+            wall: Some(crate::ThreadWall { origin_feature: 1, name: "F1:side".into() }),
+            designation: "M8".into(),
+            major_diameter: 8.0,
+            radius: 4.0,
+            pitch: 1.25,
+            internal: false,
+            axis_point: Vec3::ZERO,
+            axis: solidcraft_geom::UnitVec3::Z,
+            start: 0.0,
+            end: 10.0,
+            series: crate::thread_forms::default_series(),
+            class: None,
+            hand: Default::default(),
+            starts: 1,
+        };
+        let mut other = marking.clone();
+        assert!(same_marking(&marking, &other) && marking.same_bits(&other));
+        other.wall.as_mut().unwrap().name = "F2:side".into();
+        assert!(!same_marking(&marking, &other) && !marking.same_bits(&other));
+        assert_ne!(serde_json::to_value(&marking).unwrap(), serde_json::to_value(&other).unwrap());
+        other = marking.clone();
+        other.wall.as_mut().unwrap().origin_feature = 2;
+        assert!(!same_marking(&marking, &other) && !marking.same_bits(&other));
+        let saved = serde_json::to_value(&marking).unwrap();
+        let reopened: ThreadInfo = serde_json::from_value(saved.clone()).unwrap();
+        assert!(same_marking(&marking, &reopened));
+        let mut legacy = saved;
+        legacy.as_object_mut().unwrap().remove("wall");
+        let legacy: ThreadInfo = serde_json::from_value(legacy).unwrap();
+        assert!(legacy.wall.is_none());
+        assert!(!same_marking(&marking, &legacy) && !marking.same_bits(&legacy));
+        assert!(serde_json::to_value(legacy).unwrap().get("wall").is_none());
+    }
 
     #[test]
     fn surface_sheet_writer_distinguishes_signed_zero() {

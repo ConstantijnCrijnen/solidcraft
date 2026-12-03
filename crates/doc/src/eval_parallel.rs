@@ -737,6 +737,7 @@ mod tests {
                 f.link_threads = vec![vec![ThreadInfo {
                     feature: 0,
                     body: String::new(),
+                    wall: None,
                     designation: "M6".into(),
                     major_diameter: 6.0,
                     radius: 3.0,

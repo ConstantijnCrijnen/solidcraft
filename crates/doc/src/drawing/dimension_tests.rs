@@ -1067,3 +1067,22 @@ fn a_free_edge_across_the_contour_is_refused_with_its_cause() {
     let refused = |why: &str| why.contains("without exactly one face across it") && why.ends_with("give a radius another way");
     assert!(matches!(&got, Err(Status::Unmeasurable(why)) if refused(why)), "{got:?}");
 }
+
+#[test]
+fn an_exact_thread_wall_never_falls_back_to_split_descendants_or_duplicate_names() {
+    use solidcore_record::Vec3;
+    let mut body = ModelBody::new("Plate".into(), solidcraft_kernel::box_solid(Vec3::ZERO, Vec3::new(4., 2., 1.)).unwrap(), 11);
+    let set = |body: &mut ModelBody, names: &[&str]| {
+        body.names = crate::naming::NameCell::known(Arc::new(names.iter().map(|name| name.to_string()).collect()));
+    };
+    set(&mut body, &["F42:wall", "other1", "other2", "other3", "other4", "other5"]);
+    assert_eq!(exact_thread_wall_index(&body, "F42:wall").unwrap(), 0);
+    set(&mut body, &["F42:wall#1", "F42:wall#2", "other2", "other3", "other4", "other5"]);
+    assert_eq!(faces_with_stem(&body, "F42:wall").len(), 2);
+    assert!(matches!(exact_thread_wall_index(&body, "F42:wall"), Err(Status::Lost(_, _))));
+    // The exact survivor can change index after another face is split/reordered.
+    set(&mut body, &["other0", "other1", "other2", "other3", "F42:wall", "other5"]);
+    assert_eq!(exact_thread_wall_index(&body, "F42:wall").unwrap(), 4);
+    set(&mut body, &["F42:wall", "F42:wall", "other2", "other3", "other4", "other5"]);
+    assert!(matches!(exact_thread_wall_index(&body, "F42:wall"), Err(Status::Ambiguous(parts)) if parts.len() == 2));
+}

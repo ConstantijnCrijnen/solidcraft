@@ -452,6 +452,7 @@ fn seeded_lines_pair_onto_root_lines_only() {
 #[test]
 fn a_cosmetic_thread_is_drawn_from_its_record() {
     let info = |internal: bool, radius: f64, series: ThreadItem, designation: &str| ThreadInfo {
+        wall: None,
         feature: 1,
         body: "Body".into(),
         designation: designation.into(),
