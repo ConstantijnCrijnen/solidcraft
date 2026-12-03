@@ -1,0 +1,38 @@
+# Fork-only targeted intermediate evidence; not a replacement for project gates.
+name: Codex 23203 Stage1 Linux probe
+on:
+  push:
+    branches: ["codex/probe-23203-stage1-e749-20261203"]
+permissions:
+  contents: read
+concurrency:
+  group: codex-23203-stage1-linux-${{ github.ref }}
+  cancel-in-progress: false
+jobs:
+  stage1:
+    if: github.repository == 'ConstantijnCrijnen/solidcraft'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 180
+    env:
+      CARGO_BUILD_JOBS: "1"
+      CARGO_TARGET_DIR: ${{ runner.temp }}/23203-stage1-target
+      CARGO_TERM_COLOR: never
+      RUST_MIN_STACK: "8388608"
+      RAYON_NUM_THREADS: "2"
+      RUST_BACKTRACE: "1"
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 3
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@1.99.1
+      - name: Build libraries and execute exactly seven Doc plus five Engine cases
+        run: python3 -I scripts/ci/codex_23203_stage1.py
+      - name: Preserve exact sources and intermediate test evidence
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: codex-23203-stage1-linux-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/23203-stage1-results/
+          if-no-files-found: error
+          retention-days: 7
