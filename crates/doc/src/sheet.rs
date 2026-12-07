@@ -871,6 +871,72 @@ fn sheet_edge_names_in(st: &crate::ModelState, pts: &[Vec3], allowed: impl Fn(&c
         .collect()
 }
 
+/// Capture fresh flange picks by nearest eligible body within the established ownership tiers.
+/// Explicit bodies retain the existing capture path. Unknown distances fail the whole pick,
+/// rather than dropping a candidate or leaving a blank name for positional evaluation.
+pub fn nearest_sheet_edge_names_for(
+    doc: &crate::Document,
+    st: &crate::ModelState,
+    body: &Option<crate::BodyName>,
+    owner: u64,
+    pts: &[Vec3],
+) -> Result<Vec<String>> {
+    if body.is_some() {
+        return Ok(sheet_edge_names_for(doc, st, body, owner, pts));
+    }
+    let exact = nearest_sheet_edge_names_in(st, pts, |s| st.body(&s.body).is_some_and(|b| doc.model_body_component(b) == owner))?;
+    if exact.iter().any(|name| !name.is_empty()) {
+        return Ok(exact);
+    }
+    nearest_sheet_edge_names_in(st, pts, |s| st.body(&s.body).is_some_and(|b| doc.component_within(doc.model_body_component(b), owner)))
+}
+
+/// Keep the existing within-body name capture; ranking measures the edge that name resolves to.
+fn sheet_edge_candidate<'a>(st: &'a crate::ModelState, sheet: &crate::SurfaceSheet, point: Vec3) -> Option<(&'a crate::ModelBody, String)> {
+    sheet.free_edge_at(point).ok().flatten()?;
+    let body = st.body(&sheet.body)?;
+    let name = crate::naming::edge_names_at(body, std::slice::from_ref(&point)).into_iter().next().filter(|name| !name.is_empty())?;
+    Some((body, name))
+}
+
+fn nearest_sheet_edge_names_in(st: &crate::ModelState, pts: &[Vec3], allowed: impl Fn(&crate::SurfaceSheet) -> bool) -> Result<Vec<String>> {
+    pts.iter()
+        .map(|point| {
+            nearest_named_edge(
+                st.surface_sheets
+                    .iter()
+                    .filter(|sheet| !sheet.unfolded && allowed(sheet))
+                    .filter_map(|sheet| sheet_edge_candidate(st, sheet, *point))
+                    .map(|(body, name)| {
+                        let edge = crate::naming::edge_name_index(body)
+                            .by_name
+                            .get(&name)
+                            .copied()
+                            .ok_or_else(|| DocError::Invalid("cannot resolve a sheet edge name; select a body explicitly".into()))?;
+                        let distance = solidcraft_kernel::edge_distance(&body.body, edge, *point)?
+                            .ok_or_else(|| DocError::Invalid("cannot compare sheet edge distances; select a body explicitly".into()))?;
+                        Ok((distance, name))
+                    }),
+            )
+        })
+        .collect()
+}
+
+/// All admitted candidates must be measurable; an exact tie keeps the earlier sheet.
+fn nearest_named_edge(candidates: impl Iterator<Item = Result<(f64, String)>>) -> Result<String> {
+    let mut best: Option<(f64, String)> = None;
+    for candidate in candidates {
+        let (distance, name) = candidate?;
+        if !distance.is_finite() || distance < 0.0 {
+            return Err(DocError::Invalid("cannot compare sheet edge distances; select a body explicitly".into()));
+        }
+        if best.as_ref().is_none_or(|(was, _)| distance < *was) {
+            best = Some((distance, name));
+        }
+    }
+    Ok(best.map(|(_, name)| name).unwrap_or_default())
+}
+
 /// A [`Region2`] pre-tessellated at `1e-3` mm with per-loop bounding boxes (inflated by `1e-9`)
 /// for fast repeated point-in-region queries identical to [`Region2Geom::contains`].
 pub(crate) struct PolyRegion {
@@ -1011,6 +1077,25 @@ pub fn perforation_grid(regions: &[Region2], avoid: &[Region2], p: &SheetPerfora
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn nearest_sheet_edge_requires_every_admitted_distance_and_keeps_tie_order() {
+        let pick = |entries: &[(f64, &str)]| nearest_named_edge(entries.iter().map(|(d, name)| Ok((*d, (*name).to_string()))));
+        assert_eq!(pick(&[(3.0, "Bot"), (0.0, "Top")]).unwrap(), "Top");
+        assert_eq!(pick(&[(2.0, "A"), (2.0, "B")]).unwrap(), "A");
+        assert_eq!(pick(&[(2.0, "B"), (2.0, "A")]).unwrap(), "B");
+        for bad in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY, -1.0] {
+            assert!(pick(&[(0.0, "Top"), (bad, "Unknown")]).is_err());
+        }
+        // Even a zero-distance winner does not justify ignoring another failed candidate.
+        for failed_first in [false, true] {
+            let mut candidates = vec![Ok((0.0, "Top".to_string())), Err(DocError::Invalid("distance unavailable".into()))];
+            if failed_first {
+                candidates.reverse();
+            }
+            assert!(matches!(nearest_named_edge(candidates.into_iter()), Err(DocError::Invalid(message)) if message == "distance unavailable"));
+        }
+    }
 
     #[test]
     fn loops_lie_on_the_curves_they_are_made_of() {

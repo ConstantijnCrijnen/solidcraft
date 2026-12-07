@@ -2230,6 +2230,66 @@ fn fold_through_cut_outs() {
 }
 
 #[test]
+fn nearby_sheet_flange_picks_name_the_selected_body() {
+    // #24409: Top's lower rim is at (0, 22, 22). Bot's free rim is only sqrt(8) mm
+    // away, inside the 2 mm sheet's pick reach. Bot was named first even with body: Top.
+    fn sheets() -> Session {
+        let mut s = Session::default();
+        run(
+            &mut s,
+            "sheet.manage_rules",
+            json!({"name":"ST2", "material":"Mild steel (cold-rolled)", "gauge":"2 mm", "bend_radius":"Thickness", "active":true}),
+        );
+        for (sketch, body, offset, p0, p1, flip) in [("B", "Bot", 0, [-50, -20], [50, 20], false), ("T", "Top", 24, [-48, -22], [48, 22], true)] {
+            run(&mut s, "sketch.create", json!({"plane":"XY", "offset":offset, "name":sketch}));
+            run(&mut s, "sketch.rectangle.two_point", json!({"p0":p0, "p1":p1}));
+            run(&mut s, "sketch.finish", json!({}));
+            run(&mut s, "sheet.flange", json!({"sketch":sketch, "body_name":body, "rule":"ST2", "flip":flip}));
+            if body == "Bot" {
+                run(&mut s, "sheet.flange", json!({"type":"edge", "edges":[[0,20,2]], "height":"20 mm", "body":"Bot"}));
+            }
+        }
+        s
+    }
+    for (body, point) in [(Some("Top"), [0, 22, 22]), (None, [0, 22, 22]), (Some("Top"), [0, 20, 20])] {
+        let mut s = sheets();
+        let state = s.model.state();
+        let p = Vec3::new(point[0] as f64, point[1] as f64, point[2] as f64);
+        let expected = solidcraft_doc::naming::edge_names_at(state.body("Top").unwrap(), &[p]);
+        let top = state.body("Top").unwrap().feature;
+        assert_eq!(expected, vec![format!("F{top}:side:l3|F{top}:top")], "the flipped base's lower long rim");
+        let bot = state.body("Bot").unwrap().body.clone();
+        let bot_names = solidcraft_doc::naming::edge_names_at(state.body("Bot").unwrap(), &[p]);
+        drop(state);
+        let mut params = json!({"type":"edge", "edges":[point], "height":"10 mm", "name":"TopLip"});
+        if let Some(body) = body {
+            params["body"] = json!(body);
+        }
+        let reply = run(&mut s, "sheet.flange", params);
+        assert_eq!(reply["changed_bodies"], json!(["Top"]), "{reply}");
+        assert_eq!(s.doc.find_feature("TopLip").unwrap().edge_names, expected);
+        assert!(s.model.state().body("Bot").unwrap().body.same(&bot), "the neighbouring body stays unchanged");
+        if body.is_none() {
+            // Re-sending the same point must repair a previously captured neighbour's name.
+            let id = s.doc.find_feature("TopLip").unwrap().id;
+            assert_ne!(bot_names, expected);
+            s.doc.feature_mut(id).unwrap().edge_names = bot_names;
+            run(&mut s, "timeline.edit", json!({"feature":"TopLip", "set":{"edges":[point]}}));
+            assert!(no_errors_or_warnings(&s), "{:?}", s.model.results);
+            assert_eq!(s.doc.find_feature("TopLip").unwrap().edge_names, expected);
+            assert!(s.model.state().body("Bot").unwrap().body.same(&bot));
+        }
+        let reopened = Session::new(solidcraft_doc::Document::from_json(&s.doc.to_json()).unwrap());
+        assert!(no_errors_or_warnings(&reopened), "{:?}", reopened.model.results);
+        assert_eq!(reopened.doc.find_feature("TopLip").unwrap().edge_names, expected);
+    }
+    let mut s = sheets();
+    let before = s.doc.to_json();
+    assert!(s.execute("sheet.flange", &json!({"edges":[[0,22,22]], "height":10, "body":"Missing"})).is_err());
+    assert_eq!(s.doc.to_json(), before, "an unknown body cannot fall back to Bot or Top");
+}
+
+#[test]
 fn flange_edges_are_named_and_follow_the_base_sketch() {
     let mut s = Session::default();
     run(&mut s, "sketch.create", json!({"plane": "XY", "name": "Base"}));

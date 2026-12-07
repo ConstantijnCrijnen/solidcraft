@@ -2108,13 +2108,13 @@ fn edit_feature(s: &mut Session, p: &Value) -> Result<Value> {
                 return Err(picks_past_marker(cmd, &f.name, "picked edges"));
             }
             s.flush_deferred_edits();
-            nf.edge_names = solidcraft_doc::sheet::sheet_edge_names_for(
+            nf.edge_names = solidcraft_doc::sheet::nearest_sheet_edge_names_for(
                 &s.doc,
                 &s.model.state_before(id),
                 body,
                 nf.component,
                 &solidcraft_doc::plain(&points(a)),
-            );
+            )?;
         }
     }
     // A hole's `direction: null` (#24113): back to the way a hole made without a `direction` drills, against the
